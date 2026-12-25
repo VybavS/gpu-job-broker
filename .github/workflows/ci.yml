@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# The checks only need to read the code.
+permissions:
+  contents: read
+
+# A newer push makes the checks of an older one pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests on Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"] # the oldest we support and the one we ship
+    steps:
+      # Actions are pinned to a commit, because a tag can be moved to other code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - run: pip install --no-deps -e .
+      - run: python -m pytest
+
+  container:
+    name: Container starts, works and survives a crash
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BROKER_SPEED: "0" # time moves only when the smoke test says so
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and start
+        run: docker compose up --build --wait --wait-timeout 60
+      - name: Smoke test
+        run: python3 scripts/smoke_test.py
+      - name: Kill the process and check that Docker restarts it with its data
+        run: |
+          curl -fsS http://127.0.0.1:8000/costs > before.json
+          container=$(docker compose ps -q broker)
+          sudo kill -9 "$(docker inspect -f '{{.State.Pid}}' "$container")"
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:8000/costs > after.json
+          test "$(docker inspect -f '{{.RestartCount}}' "$container")" -eq 1
+          diff before.json after.json
+      - name: Show logs if something failed
+        if: failure()
+        run: docker compose logs
