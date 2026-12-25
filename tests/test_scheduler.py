@@ -14,7 +14,9 @@ START = datetime(2025, 3, 3, tzinfo=timezone.utc)
 @pytest.fixture
 def scheduler():
     clock = SimClock(START)
-    return Scheduler(clock, FakeProvider(clock, never_ready_rate=0, outage_rate=0))
+    provider = FakeProvider(clock, never_ready_rate=0, outage_rate=0)
+    # These tests are about placement, so idle nodes are kept.
+    return Scheduler(clock, provider, idle_timeout=timedelta(days=1))
 
 
 def ready_node(scheduler, team, type_name):

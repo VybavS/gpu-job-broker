@@ -26,6 +26,10 @@ MAX_RETRY_DELAY = timedelta(minutes=5)
 # the failure at 15 minutes would only cost more money and delay the jobs.
 STARTUP_TIMEOUT = timedelta(minutes=9)
 
+# About as long as replacing a node takes (4 to 8 minutes), so a team that sends its
+# next job soon does not wait for a new node, and idle time stays short.
+IDLE_TIMEOUT = timedelta(minutes=10)
+
 # A waiting job gains one priority level each time this passes, so low priority
 # means later, not never.
 AGING_STEP = timedelta(hours=2)
@@ -57,11 +61,16 @@ def jobs_that_do_not_fit(jobs: list[Job], gaps: list[int]) -> list[Job]:
 
 class Scheduler:
     def __init__(
-        self, clock: SimClock, provider: FakeProvider, max_nodes_per_team: int = 6
+        self,
+        clock: SimClock,
+        provider: FakeProvider,
+        max_nodes_per_team: int = 6,
+        idle_timeout: timedelta = IDLE_TIMEOUT,
     ):
         self.clock = clock
         self.provider = provider
         self.max_nodes_per_team = max_nodes_per_team
+        self.idle_timeout = idle_timeout
         self.jobs: dict[str, Job] = {}
         self.launch_failures = 0  # in a row, because of missing capacity
         self.retry_launch_at: datetime | None = None
@@ -97,7 +106,8 @@ class Scheduler:
         """Do all the work that is possible right now."""
         self.provider.refresh()
         self._give_up_on_stuck_nodes()
-        self._place_queued_jobs()
+        self._place_queued_jobs()  # before the reaper, so idle nodes are used first
+        self._terminate_idle_nodes()
         self._launch_nodes_for_waiting_jobs()
 
     def launch_for(self, team: str, type_name: str) -> Node:
@@ -111,6 +121,13 @@ class Scheduler:
             for job in self.jobs.values()
             if job.state is JobState.RUNNING and job.node_id == node.id
         ]
+
+    def idle_since(self, node: Node) -> datetime | None:
+        """When the node last became idle, or None if it is starting, busy or ended."""
+        if node.state is not NodeState.READY or self.running_on(node):
+            return None
+        finished = [j.finished_at for j in self.jobs.values() if j.node_id == node.id]
+        return max(finished, default=node.ready_at)
 
     def free_gpus(self, node: Node) -> int:
         return node.type.gpus - sum(job.gpus for job in self.running_on(node))
@@ -141,6 +158,20 @@ class Scheduler:
             if node.state is NodeState.STARTING and age >= STARTUP_TIMEOUT:
                 self.provider.terminate_node(node.id)
 
+    def _terminate_idle_nodes(self) -> None:
+        for node in self.provider.alive_nodes():
+            idle_since = self.idle_since(node)
+            if idle_since and self.clock.now - idle_since > self.idle_timeout:
+                self.provider.terminate_node(node.id)
+
+    def _release_longest_idle_node(self) -> bool:
+        """Free a slot early for a waiting job. False if no node is idle."""
+        idle = [n for n in self.provider.alive_nodes() if self.idle_since(n)]
+        if not idle:
+            return False
+        self.provider.terminate_node(min(idle, key=self.idle_since).id)
+        return True
+
     def _place_queued_jobs(self) -> None:
         for queue in self.queues().values():
             for job in queue:
@@ -162,6 +193,8 @@ class Scheduler:
             try:
                 node = self.launch_for(team, type_name)
             except NodeLimitReached:
+                if self._release_longest_idle_node():
+                    continue
                 return  # not a fault: try again on the next tick
             except CapacityUnavailable:
                 self._delay_next_launch()
