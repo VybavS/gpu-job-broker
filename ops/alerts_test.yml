@@ -1,0 +1,61 @@
+# promtool test rules ops/alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: a short restart does not page, a long failure does
+    interval: 1m
+    input_series:
+      - { series: 'up{job="broker"}', values: "1 0 0 0 1 0x20" }
+    alert_rule_test:
+      - { eval_time: 5m, alertname: BrokerNotWorking, exp_alerts: [] }
+      - eval_time: 11m
+        alertname: BrokerNotWorking
+        exp_alerts:
+          - exp_labels: { severity: page, job: broker }
+            exp_annotations:
+              summary: The broker has not scheduled anything for 5 minutes. Nodes still cost money.
+              runbook: docs/runbook.md#brokernotworking
+
+  - name: running but unable to save also pages
+    interval: 1m
+    input_series:
+      - { series: 'up{job="broker"}', values: "1x20" }
+      - { series: broker_seconds_since_last_tick, values: "1 60+60x20" }
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BrokerNotWorking
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations:
+              summary: The broker has not scheduled anything for 5 minutes. Nodes still cost money.
+              runbook: docs/runbook.md#brokernotworking
+
+  - name: the worst values of a normal week stay silent
+    interval: 1m
+    input_series:
+      - { series: 'broker_longest_wait_seconds{team="vision"}', values: "8040x20" }
+      - { series: broker_launch_failures_in_a_row, values: "12x20" }
+    alert_rule_test:
+      - { eval_time: 15m, alertname: JobsWaitTooLong, exp_alerts: [] }
+      - { eval_time: 15m, alertname: NoCloudCapacity, exp_alerts: [] }
+
+  - name: worse than that opens a ticket
+    interval: 1m
+    input_series:
+      - { series: 'broker_longest_wait_seconds{team="vision"}', values: "14401x20" }
+      - { series: broker_launch_failures_in_a_row, values: "15x20" }
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: JobsWaitTooLong
+        exp_alerts:
+          - exp_labels: { severity: ticket, team: vision }
+            exp_annotations:
+              summary: A job of team vision has waited over 4 hours.
+              runbook: docs/runbook.md#jobswaittoolong
+      - eval_time: 15m
+        alertname: NoCloudCapacity
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations:
+              summary: The cloud has refused to launch nodes for about an hour.
+              runbook: docs/runbook.md#nocloudcapacity

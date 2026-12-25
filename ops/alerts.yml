@@ -1,0 +1,32 @@
+# Few on purpose: the platform team cannot be paged every week. Only a problem that
+# a person must fix now pages. The limits are above anything seen in ten replays of
+# the trace: 134 minutes for the longest wait and 12 launch failures in a row.
+#
+# Not an alert: jobs far over their estimate. There are about 68 in a normal week.
+groups:
+  - name: broker
+    rules:
+      - alert: BrokerNotWorking
+        # Not reachable, or running but unable to schedule or save.
+        expr: up{job="broker"} == 0 or broker_seconds_since_last_tick > 60
+        for: 5m # longer than a restart or a deployment
+        labels: { severity: page }
+        annotations:
+          summary: The broker has not scheduled anything for 5 minutes. Nodes still cost money.
+          runbook: docs/runbook.md#brokernotworking
+
+      - alert: NoCloudCapacity
+        # The 15th failure in a row comes after about an hour.
+        expr: broker_launch_failures_in_a_row >= 15
+        labels: { severity: ticket }
+        annotations:
+          summary: The cloud has refused to launch nodes for about an hour.
+          runbook: docs/runbook.md#nocloudcapacity
+
+      - alert: JobsWaitTooLong
+        expr: broker_longest_wait_seconds > 4 * 3600
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: A job of team {{ $labels.team }} has waited over 4 hours.
+          runbook: docs/runbook.md#jobswaittoolong

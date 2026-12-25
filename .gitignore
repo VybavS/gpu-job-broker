@@ -5,5 +5,6 @@ __pycache__/
 *.db
 *.db-*
 .env
+.env.new
 ~$*
 *.egg-info/

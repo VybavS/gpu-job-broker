@@ -34,6 +34,17 @@ jobs:
       - run: pip install --no-deps -e .
       - run: python -m pytest
 
+  alerts:
+    name: Alert rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check that alerts fire when they should and stay silent otherwise
+        run: |
+          docker compose --profile monitoring run --rm --no-deps --entrypoint promtool \
+            prometheus test rules /etc/prometheus/alerts_test.yml
+
   container:
     name: Container starts, works and survives a crash
     runs-on: ubuntu-24.04

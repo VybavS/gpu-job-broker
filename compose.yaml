@@ -3,7 +3,7 @@ services:
     build:
       context: .
       target: service
-    image: gpu-job-broker:${BROKER_TAG:-local}
+    image: ${BROKER_IMAGE:-gpu-job-broker}:${BROKER_TAG:-local}
     ports:
       # Only this computer can connect, because the API has no login yet.
       - "127.0.0.1:${BROKER_PORT:-8000}:8000"
@@ -23,5 +23,17 @@ services:
     logging: # keep at most 30 MB of logs
       options: { max-size: 10m, max-file: "3" }
 
+  # Optional: docker compose --profile monitoring up, then http://localhost:9090/alerts
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./ops:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    restart: unless-stopped
+
 volumes:
   broker-data:
+  prometheus-data:
