@@ -98,6 +98,11 @@ class TimeOut(BaseModel):
     now: datetime
 
 
+class Health(BaseModel):
+    healthy: bool
+    version: str
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
 
@@ -126,6 +131,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except InvalidTransition as error:
                 raise HTTPException(409, str(error))
         return JobOut.of(job)
+
+    @app.get("/healthz")
+    def get_health(response: Response) -> Health:
+        """200 while the service works, 503 once it can no longer schedule or save."""
+        healthy = service().is_healthy()
+        if not healthy:
+            response.status_code = 503
+        return Health(healthy=healthy, version=__version__)
 
     @app.post("/jobs", status_code=201)
     def submit_job(new: NewJob, response: Response) -> JobOut:

@@ -1,0 +1,25 @@
+services:
+  broker:
+    build:
+      context: .
+      target: service
+    image: gpu-job-broker:${BROKER_TAG:-local}
+    ports:
+      # Only this computer can connect, because the API has no login yet.
+      - "127.0.0.1:${BROKER_PORT:-8000}:8000"
+    environment:
+      BROKER_SPEED: ${BROKER_SPEED:-60} # simulated seconds per real second
+      BROKER_IDLE_MINUTES: ${BROKER_IDLE_MINUTES:-10}
+      BROKER_MAX_NODES_PER_TEAM: ${BROKER_MAX_NODES_PER_TEAM:-8}
+    volumes:
+      - broker-data:/data
+    restart: unless-stopped
+    # The service needs none of these rights, so it does not get them.
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+
+volumes:
+  broker-data:

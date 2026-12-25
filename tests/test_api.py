@@ -1,10 +1,12 @@
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from broker import __version__
 from broker.api import create_app
 from broker.service import Settings
 
@@ -147,6 +149,29 @@ def test_time_moves_by_itself(tmp_path):
         while client.get(f"/jobs/{job}").json()["state"] != "running":
             assert time.monotonic() < deadline
             time.sleep(0.1)
+
+
+def test_health_fails_when_saving_fails_and_recovers(settings, monkeypatch):
+    monkeypatch.setattr("broker.service.UNHEALTHY_AFTER_SECONDS", 1.5)
+    app = create_app(replace(settings, speed=60))
+    with TestClient(app) as client:
+        assert client.get("/healthz").json() == {"healthy": True, "version": __version__}
+        store = app.state.service.store
+        real_save = store.save
+
+        def disk_full(scheduler):
+            raise sqlite3.OperationalError("database or disk is full")
+
+        store.save = disk_full
+        time.sleep(2.7)
+        assert client.get("/healthz").status_code == 503
+        store.save = real_save
+        time.sleep(1.2)
+        assert client.get("/healthz").status_code == 200
+
+
+def test_health_with_a_stopped_clock(client):
+    assert client.get("/healthz").status_code == 200
 
 
 def test_settings_come_from_the_environment(monkeypatch):

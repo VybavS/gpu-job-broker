@@ -1,0 +1,9 @@
+# Only what the image needs. Everything else, such as .git and local databases, stays out.
+*
+!broker
+!tests
+!data
+!pyproject.toml
+!requirements.txt
+!requirements-dev.txt
+**/__pycache__

@@ -9,6 +9,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,6 +24,9 @@ log = logging.getLogger(__name__)
 
 # Long jumps are split into steps, so nodes and retries are handled on time.
 TICK = timedelta(minutes=1)
+
+# The clock moves and saves every second. A long jump may hold it up for a few.
+UNHEALTHY_AFTER_SECONDS = 15
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,7 @@ class Service:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._last_tick = time.monotonic()
         self._scheduler = self._new_scheduler()
         if not self.store.load(self._scheduler):
             self.store.save(self._scheduler)
@@ -113,9 +118,16 @@ class Service:
         with self._lock:
             self.store.close()
 
+    def is_healthy(self) -> bool:
+        """False if time has stopped moving, for example because saving fails."""
+        if self.settings.speed == 0:
+            return True
+        return time.monotonic() - self._last_tick < UNHEALTHY_AFTER_SECONDS
+
     def _run_clock(self) -> None:
         while not self._stop.wait(1):
             try:
                 self.advance(timedelta(seconds=self.settings.speed))
+                self._last_tick = time.monotonic()
             except Exception:
                 log.exception("tick failed, trying again in a second")
