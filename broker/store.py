@@ -56,7 +56,8 @@ def to_time(text: str | None) -> datetime | None:
 
 class Store:
     def __init__(self, path: str):
-        self.db = sqlite3.connect(path)
+        # Any request thread may use the connection, but the service allows one at a time.
+        self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
