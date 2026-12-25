@@ -4,7 +4,7 @@ from random import Random
 import pytest
 
 from broker.clock import SimClock
-from broker.costs import cost_report, node_cost
+from broker.costs import TeamCost, cost_report, node_cost
 from broker.models import NODE_TYPES, Job, JobState, Node, NodeState, Priority
 from broker.provider import FakeProvider
 from broker.scheduler import Scheduler
@@ -37,6 +37,11 @@ def test_unused_time_is_paid_by_the_team_that_owns_the_node():
     assert report["nlp"].total_cost == pytest.approx(9.00)
     assert report["nlp"].used_cost == pytest.approx(2.25)
     assert report["nlp"].unused_cost == pytest.approx(6.75)
+    assert report["nlp"].used_percent == pytest.approx(25)
+
+
+def test_used_percent_without_any_cost_is_zero():
+    assert TeamCost().used_percent == 0
 
 
 @pytest.mark.parametrize("state", [JobState.FAILED, JobState.CANCELLED])

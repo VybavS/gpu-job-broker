@@ -39,6 +39,11 @@ class TeamCost:
     def total_cost(self) -> float:
         return self.used_cost + self.unused_cost
 
+    @property
+    def used_percent(self) -> float:
+        """How much of the team's spend went to running jobs."""
+        return 100 * self.used_cost / self.total_cost if self.total_cost else 0.0
+
 
 def cost_report(
     jobs: Iterable[Job],
