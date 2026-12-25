@@ -107,6 +107,7 @@ class Node:
     id: str
     type: NodeType
     launched_at: datetime  # billing starts here, not when the node is ready
+    team: str | None = None  # the only team that ever uses this node
     state: NodeState = NodeState.STARTING
     ready_at: datetime | None = None
     ended_at: datetime | None = None
