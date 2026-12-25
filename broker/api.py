@@ -1,14 +1,17 @@
 """The HTTP API. Start it with: uvicorn broker.api:create_app --factory"""
 
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from broker import __version__
 from broker.costs import cost_report
+from broker.metrics import metrics_text
 from broker.models import InvalidTransition, Job, JobState, Node, Priority
 from broker.scheduler import KeyConflict, Scheduler
 from broker.service import Service, Settings
@@ -103,8 +106,23 @@ class Health(BaseModel):
     version: str
 
 
+def set_up_logging() -> None:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s level=%(levelname)s %(message)s"))
+    logger = logging.getLogger("broker")
+    logger.handlers = [handler]
+    logger.setLevel(logging.INFO)
+
+
+def is_worth_logging(record: logging.LogRecord) -> bool:
+    """Health checks and metrics are requested all the time and would hide the rest."""
+    return not any(path in record.getMessage() for path in ("/healthz", "/metrics"))
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
+    set_up_logging()
+    logging.getLogger("uvicorn.access").addFilter(is_worth_logging)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -139,6 +157,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not healthy:
             response.status_code = 503
         return Health(healthy=healthy, version=__version__)
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    def get_metrics() -> str:
+        """For Prometheus: queue, waits, nodes, failures and cost."""
+        with service().read() as scheduler:
+            return metrics_text(scheduler, service().seconds_since_tick())
 
     @app.post("/jobs", status_code=201)
     def submit_job(new: NewJob, response: Response) -> JobOut:

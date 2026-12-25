@@ -20,6 +20,8 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 256m
+    logging: # keep at most 30 MB of logs
+      options: { max-size: 10m, max-file: "3" }
 
 volumes:
   broker-data:

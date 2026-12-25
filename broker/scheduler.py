@@ -14,6 +14,7 @@ Priority orders jobs inside one team only. If it worked across teams, every team
 would mark every job high. It never interrupts a running job.
 """
 
+import logging
 from datetime import datetime, timedelta
 
 from broker.clock import SimClock
@@ -24,6 +25,8 @@ from broker.provider import (
     FakeProvider,
     NodeLimitReached,
 )
+
+log = logging.getLogger(__name__)
 
 # Wait 1, 2, 4, then 5 minutes between launch attempts while there is no capacity.
 FIRST_RETRY_DELAY = timedelta(minutes=1)
@@ -115,6 +118,9 @@ class Scheduler:
         if original := self._job_with_same_key(job):
             return original
         self.add(job)
+        self._log(
+            "job_submitted", job=job.id, team=team, gpus=gpus, priority=priority.name.lower()
+        )
         return job
 
     def add(self, job: Job) -> None:
@@ -138,10 +144,20 @@ class Scheduler:
         job = self.jobs[job_id]
         job.finish(state, self.clock.now)
         del self.unfinished[job_id]
+        self._log("job_ended", job=job.id, team=job.team, state=state.value)
         return job
 
     def cancel(self, job_id: str) -> Job:
         return self.finish(job_id, JobState.CANCELLED)
+
+    def _log(self, event: str, level: int = logging.INFO, **fields) -> None:
+        """One line per decision, as name=value pairs that are easy to search."""
+        fields = {"event": event, "sim_time": f"{self.clock.now:%Y-%m-%dT%H:%M:%SZ}", **fields}
+        log.log(level, " ".join(f"{name}={value}" for name, value in fields.items()))
+
+    def _terminate(self, node: Node, reason: str, level: int = logging.INFO) -> None:
+        self.provider.terminate_node(node.id)
+        self._log("node_terminated", level, node=node.id, team=node.team, reason=reason)
 
     def tick(self) -> None:
         """Do all the work that is possible right now."""
@@ -155,6 +171,7 @@ class Scheduler:
     def launch_for(self, team: str, type_name: str) -> Node:
         node = self.provider.launch_node(type_name)
         node.team = team
+        self._log("node_launched", node=node.id, team=team, type=type_name)
         return node
 
     def running_on(self, node: Node) -> list[Job]:
@@ -198,7 +215,7 @@ class Scheduler:
         for node in self.provider.alive_nodes():
             age = self.clock.now - node.launched_at
             if node.state is NodeState.STARTING and age >= STARTUP_TIMEOUT:
-                self.provider.terminate_node(node.id)
+                self._terminate(node, "never_ready", logging.WARNING)
 
     def _teams_that_outgrew_small_nodes(self) -> set[str]:
         """Teams with a long queue that can only grow by replacing small nodes."""
@@ -219,14 +236,14 @@ class Scheduler:
                 continue
             too_small = node.team in outgrown and node.type.gpus < LARGEST_NODE_GPUS
             if too_small or self.clock.now - idle_since > self.idle_timeout:
-                self.provider.terminate_node(node.id)
+                self._terminate(node, "too_small" if too_small else "idle")
 
     def _release_longest_idle_node(self) -> bool:
         """Free a slot early for a waiting job. False if no node is idle."""
         idle = [n for n in self.provider.alive_nodes() if self.idle_since(n)]
         if not idle:
             return False
-        self.provider.terminate_node(min(idle, key=self.idle_since).id)
+        self._terminate(min(idle, key=self.idle_since), "slot_needed")
         return True
 
     def _place_queued_jobs(self, outgrown: set[str]) -> None:
@@ -237,6 +254,10 @@ class Scheduler:
                 node = self._find_node(job, min_node_gpus)
                 if node:
                     job.start(node.id, self.clock.now)
+                    waited = self._waited(job) // timedelta(minutes=1)
+                    self._log(
+                        "job_started", job=job.id, team=team, node=node.id, waited_minutes=waited
+                    )
                 elif self._waited(job) >= OVERTAKING_LIMIT:
                     break
 
@@ -286,6 +307,13 @@ class Scheduler:
         delay = min(FIRST_RETRY_DELAY * 2**self.launch_failures, MAX_RETRY_DELAY)
         self.launch_failures += 1
         self.retry_launch_at = self.clock.now + delay
+        self._log(
+            "launch_refused",
+            logging.WARNING,
+            reason="no_capacity",
+            failures=self.launch_failures,
+            retry_in_minutes=delay // timedelta(minutes=1),
+        )
 
     def _find_node(self, job: Job, min_node_gpus: int) -> Node | None:
         """The fullest node that still fits, which keeps larger gaps for larger jobs."""

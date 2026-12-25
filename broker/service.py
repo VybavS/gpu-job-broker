@@ -62,8 +62,16 @@ class Service:
         self._thread: threading.Thread | None = None
         self._last_tick = time.monotonic()
         self._scheduler = self._new_scheduler()
-        if not self.store.load(self._scheduler):
+        if self.store.load(self._scheduler):
+            log.info(
+                "event=state_restored jobs=%d nodes=%d sim_time=%s",
+                len(self._scheduler.jobs),
+                len(self._scheduler.provider.nodes),
+                self._scheduler.clock.now.isoformat(),
+            )
+        else:
             self.store.save(self._scheduler)
+            log.info("event=new_database path=%s", settings.db_path)
 
     def _new_scheduler(self) -> Scheduler:
         clock = SimClock(datetime.fromisoformat(self.settings.start_time))
@@ -99,7 +107,8 @@ class Service:
     def _save(self) -> None:
         try:
             self.store.save(self._scheduler)
-        except sqlite3.Error:
+        except sqlite3.Error as error:
+            log.error("event=save_failed error=%s", error)
             # Memory is now ahead of the disk. Go back to what was really saved.
             restored = self._new_scheduler()
             self.store.load(restored)
@@ -120,9 +129,11 @@ class Service:
 
     def is_healthy(self) -> bool:
         """False if time has stopped moving, for example because saving fails."""
-        if self.settings.speed == 0:
-            return True
-        return time.monotonic() - self._last_tick < UNHEALTHY_AFTER_SECONDS
+        return self.seconds_since_tick() < UNHEALTHY_AFTER_SECONDS
+
+    def seconds_since_tick(self) -> float:
+        """Always 0 when the clock is stopped on purpose."""
+        return time.monotonic() - self._last_tick if self.settings.speed > 0 else 0.0
 
     def _run_clock(self) -> None:
         while not self._stop.wait(1):
