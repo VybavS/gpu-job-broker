@@ -47,6 +47,7 @@ class Job:
     node_id: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    client_key: str | None = None  # chosen by the client to make retries safe
 
     def __post_init__(self):
         if not self.team.strip():

@@ -18,6 +18,10 @@ class SimClock:
     def now(self) -> datetime:
         return self._now
 
+    def restore(self, moment: datetime) -> None:
+        """Continue from a saved time after a restart."""
+        self._now = to_utc(moment)
+
     def advance(self, delta: timedelta) -> datetime:
         return self.advance_to(self._now + delta)
 

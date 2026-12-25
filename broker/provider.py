@@ -45,8 +45,9 @@ class FakeProvider:
         self.nodes: dict[str, Node] = {}
         self.attempts = 0
         self.outage_until: datetime | None = None
-        # When each starting node will be ready or fail. The scheduler must not look.
-        self._boot_plan: dict[str, tuple[datetime, NodeState]] = {}
+        # When each starting node will be ready or fail. Saved with the rest of the
+        # state, but the scheduler must not look: a real cloud would not tell it.
+        self.boot_plan: dict[str, tuple[datetime, NodeState]] = {}
 
     def launch_node(self, type_name: str) -> Node:
         node_type = NODE_TYPES[type_name]
@@ -71,7 +72,7 @@ class FakeProvider:
         else:
             plan = (now + timedelta(seconds=rng.randint(*READY_SECONDS)), NodeState.READY)
         self.nodes[node.id] = node
-        self._boot_plan[node.id] = plan
+        self.boot_plan[node.id] = plan
         return node
 
     def terminate_node(self, node_id: str) -> None:
@@ -81,11 +82,11 @@ class FakeProvider:
         if node.ended_at is None:
             node.state = NodeState.TERMINATED
             node.ended_at = self.clock.now
-            self._boot_plan.pop(node_id, None)
+            self.boot_plan.pop(node_id, None)
 
     def refresh(self) -> None:
         """Apply every startup result that is due by now, at the time it happened."""
-        for node_id, (due, result) in list(self._boot_plan.items()):
+        for node_id, (due, result) in list(self.boot_plan.items()):
             if due > self.clock.now:
                 continue
             node = self.nodes[node_id]
@@ -94,11 +95,11 @@ class FakeProvider:
                 node.ready_at = due
             else:
                 node.ended_at = due
-            del self._boot_plan[node_id]
+            del self.boot_plan[node_id]
 
     def alive_nodes(self) -> list[Node]:
         return [n for n in self.nodes.values() if n.ended_at is None]
 
     def next_event_at(self) -> datetime | None:
         """For the simulator only: when to move the clock to next."""
-        return min((due for due, _ in self._boot_plan.values()), default=None)
+        return min((due for due, _ in self.boot_plan.values()), default=None)

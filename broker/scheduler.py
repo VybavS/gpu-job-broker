@@ -39,6 +39,10 @@ AGING_STEP = timedelta(hours=2)
 OVERTAKING_LIMIT = timedelta(minutes=30)
 
 
+class KeyConflict(Exception):
+    """The client key was already used for a different job."""
+
+
 def smallest_type_for(gpus: int) -> str:
     """The smallest node type with this many GPUs, or the largest if none has."""
     types = sorted(NODE_TYPES.values(), key=lambda t: t.gpus)
@@ -81,7 +85,9 @@ class Scheduler:
         gpus: int,
         estimated_minutes: int,
         priority: Priority = Priority.NORMAL,
+        client_key: str | None = None,
     ) -> Job:
+        """Add a job. Repeating a team's client key returns the original job."""
         job = Job(
             id=f"job-{len(self.jobs) + 1}",
             team=team,
@@ -89,9 +95,23 @@ class Scheduler:
             estimated_minutes=estimated_minutes,
             priority=priority,
             submitted_at=self.clock.now,
+            client_key=client_key,
         )
+        if original := self._job_with_same_key(job):
+            return original
         self.jobs[job.id] = job
         return job
+
+    def _job_with_same_key(self, new: Job) -> Job | None:
+        if new.client_key is None:
+            return None
+        for job in self.jobs.values():
+            if (job.team, job.client_key) == (new.team, new.client_key):
+                for field in ("gpus", "estimated_minutes", "priority"):
+                    if getattr(job, field) != getattr(new, field):
+                        raise KeyConflict(f"key already used by {job.id}, other {field}")
+                return job
+        return None
 
     def finish(self, job_id: str, state: JobState) -> Job:
         """End a job. Its GPUs are free from this moment."""
