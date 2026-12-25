@@ -5,8 +5,10 @@ python -m broker.replay data/01a_trace.csv             # one run, per team
 python -m broker.replay data/01a_trace.csv --compare   # both policies, 5 runs each
 ```
 
-The fake cloud fails at random, so the comparison averages 5 runs with different
-seeds. The same seed always gives the same result.
+The simulated cloud provider includes random failures, such as missing capacity and nodes
+that never start. One run could therefore be unusually lucky or unlucky, so the comparison
+averages 5 runs, each with a different random seed. The same seed always gives the same
+result, so both commands can be repeated with identical output.
 
 ## Data problems and what we did
 
