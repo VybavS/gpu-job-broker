@@ -6,7 +6,9 @@ stay on a disk after a job ends. So an idle node is never passed to another team
 
 Fairness between teams: nodes belong to teams, so what teams compete for is the
 right to launch one. The team holding the fewest GPUs goes first, and no team may
-hold more than max_nodes_per_team nodes, so a burst cannot take every slot.
+hold more than max_nodes_per_team nodes, so a burst cannot take every slot. When a
+team has a long queue but cannot launch more nodes, its small ones make way for
+large ones, because the limit counts nodes and not GPUs.
 
 Priority orders jobs inside one team only. If it worked across teams, every team
 would mark every job high. It never interrupts a running job.
@@ -16,7 +18,12 @@ from datetime import datetime, timedelta
 
 from broker.clock import SimClock
 from broker.models import NODE_TYPES, Job, JobState, Node, NodeState, Priority
-from broker.provider import CapacityUnavailable, FakeProvider, NodeLimitReached
+from broker.provider import (
+    MAX_ALIVE_NODES,
+    CapacityUnavailable,
+    FakeProvider,
+    NodeLimitReached,
+)
 
 # Wait 1, 2, 4, then 5 minutes between launch attempts while there is no capacity.
 FIRST_RETRY_DELAY = timedelta(minutes=1)
@@ -29,6 +36,12 @@ STARTUP_TIMEOUT = timedelta(minutes=9)
 # About as long as replacing a node takes (4 to 8 minutes), so a team that sends its
 # next job soon does not wait for a new node, and idle time stays short.
 IDLE_TIMEOUT = timedelta(minutes=10)
+
+# Leaves 2 of the 10 slots for other teams. Chosen by replaying the trace, see
+# docs/analysis.md.
+MAX_NODES_PER_TEAM = 8
+
+LARGEST_NODE_GPUS = max(t.gpus for t in NODE_TYPES.values())
 
 # A waiting job gains one priority level each time this passes, so low priority
 # means later, not never.
@@ -68,7 +81,7 @@ class Scheduler:
         self,
         clock: SimClock,
         provider: FakeProvider,
-        max_nodes_per_team: int = 6,
+        max_nodes_per_team: int = MAX_NODES_PER_TEAM,
         idle_timeout: timedelta = IDLE_TIMEOUT,
     ):
         self.clock = clock
@@ -76,6 +89,8 @@ class Scheduler:
         self.max_nodes_per_team = max_nodes_per_team
         self.idle_timeout = idle_timeout
         self.jobs: dict[str, Job] = {}
+        # Every tick reads these many times, so finished jobs are kept out.
+        self.unfinished: dict[str, Job] = {}
         self.launch_failures = 0  # in a row, because of missing capacity
         self.retry_launch_at: datetime | None = None
 
@@ -99,8 +114,13 @@ class Scheduler:
         )
         if original := self._job_with_same_key(job):
             return original
-        self.jobs[job.id] = job
+        self.add(job)
         return job
+
+    def add(self, job: Job) -> None:
+        self.jobs[job.id] = job
+        if not job.is_finished:
+            self.unfinished[job.id] = job
 
     def _job_with_same_key(self, new: Job) -> Job | None:
         if new.client_key is None:
@@ -117,6 +137,7 @@ class Scheduler:
         """End a job. Its GPUs are free from this moment."""
         job = self.jobs[job_id]
         job.finish(state, self.clock.now)
+        del self.unfinished[job_id]
         return job
 
     def cancel(self, job_id: str) -> Job:
@@ -126,8 +147,9 @@ class Scheduler:
         """Do all the work that is possible right now."""
         self.provider.refresh()
         self._give_up_on_stuck_nodes()
-        self._place_queued_jobs()  # before the reaper, so idle nodes are used first
-        self._terminate_idle_nodes()
+        outgrown = self._teams_that_outgrew_small_nodes()
+        self._place_queued_jobs(outgrown)  # before the reaper, so idle nodes are used
+        self._terminate_idle_nodes(outgrown)
         self._launch_nodes_for_waiting_jobs()
 
     def launch_for(self, team: str, type_name: str) -> Node:
@@ -138,7 +160,7 @@ class Scheduler:
     def running_on(self, node: Node) -> list[Job]:
         return [
             job
-            for job in self.jobs.values()
+            for job in self.unfinished.values()
             if job.state is JobState.RUNNING and job.node_id == node.id
         ]
 
@@ -155,7 +177,7 @@ class Scheduler:
     def queues(self) -> dict[str, list[Job]]:
         """Queued jobs per team, in the order they should start."""
         queues: dict[str, list[Job]] = {}
-        for job in self.jobs.values():
+        for job in self.unfinished.values():
             if job.state is JobState.QUEUED:
                 queues.setdefault(job.team, []).append(job)
         for queue in queues.values():
@@ -178,10 +200,25 @@ class Scheduler:
             if node.state is NodeState.STARTING and age >= STARTUP_TIMEOUT:
                 self.provider.terminate_node(node.id)
 
-    def _terminate_idle_nodes(self) -> None:
+    def _teams_that_outgrew_small_nodes(self) -> set[str]:
+        """Teams with a long queue that can only grow by replacing small nodes."""
+        if self.retry_launch_at:
+            return set()  # no capacity: a node given up now might not be replaced
+        no_free_slot = len(self.provider.alive_nodes()) >= MAX_ALIVE_NODES
+        return {
+            team
+            for team, queue in self.queues().items()
+            if sum(job.gpus for job in queue) > LARGEST_NODE_GPUS
+            and (no_free_slot or len(self.nodes_of(team)) >= self.max_nodes_per_team)
+        }
+
+    def _terminate_idle_nodes(self, outgrown: set[str]) -> None:
         for node in self.provider.alive_nodes():
             idle_since = self.idle_since(node)
-            if idle_since and self.clock.now - idle_since > self.idle_timeout:
+            if idle_since is None:
+                continue
+            too_small = node.team in outgrown and node.type.gpus < LARGEST_NODE_GPUS
+            if too_small or self.clock.now - idle_since > self.idle_timeout:
                 self.provider.terminate_node(node.id)
 
     def _release_longest_idle_node(self) -> bool:
@@ -192,10 +229,12 @@ class Scheduler:
         self.provider.terminate_node(min(idle, key=self.idle_since).id)
         return True
 
-    def _place_queued_jobs(self) -> None:
-        for queue in self.queues().values():
+    def _place_queued_jobs(self, outgrown: set[str]) -> None:
+        for team, queue in self.queues().items():
+            # Without new jobs, small nodes empty out and can be replaced.
+            min_node_gpus = LARGEST_NODE_GPUS if team in outgrown else 1
             for job in queue:
-                node = self._find_node(job)
+                node = self._find_node(job, min_node_gpus)
                 if node:
                     job.start(node.id, self.clock.now)
                 elif self._waited(job) >= OVERTAKING_LIMIT:
@@ -248,12 +287,13 @@ class Scheduler:
         self.launch_failures += 1
         self.retry_launch_at = self.clock.now + delay
 
-    def _find_node(self, job: Job) -> Node | None:
+    def _find_node(self, job: Job, min_node_gpus: int) -> Node | None:
         """The fullest node that still fits, which keeps larger gaps for larger jobs."""
         candidates = [
             node
             for node in self.nodes_of(job.team)
             if node.state is NodeState.READY
+            and node.type.gpus >= min_node_gpus
             and self.free_gpus(node) >= job.gpus
         ]
         return min(candidates, key=self.free_gpus, default=None)

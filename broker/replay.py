@@ -1,6 +1,7 @@
 """Replays a recorded week of jobs through the scheduler and reports the result.
 
-Run it with: python -m broker.replay data/01a_trace.csv
+Run it with:   python -m broker.replay data/01a_trace.csv
+Compare with:  python -m broker.replay data/01a_trace.csv --compare
 """
 
 import argparse
@@ -9,14 +10,17 @@ import heapq
 import math
 from collections import Counter
 from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
+from statistics import mean
 
 from broker.clock import SimClock, to_utc
 from broker.costs import TeamCost, cost_report
 from broker.models import ALLOWED_GPUS, JobState, Priority
-from broker.provider import FakeProvider
-from broker.scheduler import IDLE_TIMEOUT, Scheduler
+from broker.provider import MAX_ALIVE_NODES, FakeProvider
+from broker.scheduler import IDLE_TIMEOUT, MAX_NODES_PER_TEAM, Scheduler
 
 TICK = timedelta(minutes=1)  # the live service ticks at least this often too
 
@@ -78,6 +82,31 @@ def load_trace(path: str) -> Trace:
             first_line[job] = line
     trace.jobs = sorted(first_line, key=lambda job: job.submitted_at)
     return trace
+
+
+class FirstComeFirstServed(Scheduler):
+    """The policy to compare with: whoever waits longest goes first.
+
+    It has no fairness, no priorities and no limit per team. Team isolation, node
+    sizes, retries and the idle reaper are the same.
+    """
+
+    def __init__(self, clock: SimClock, provider: FakeProvider, **settings):
+        settings["max_nodes_per_team"] = MAX_ALIVE_NODES
+        super().__init__(clock, provider, **settings)
+
+    def _current_priority(self, job) -> int:
+        return 0
+
+    def _next_team_to_launch_for(self, waiting) -> str | None:
+        teams = [team for team, jobs in waiting.items() if jobs]
+        return min(teams, key=lambda t: waiting[t][0].submitted_at, default=None)
+
+    def _teams_that_outgrew_small_nodes(self) -> set[str]:
+        return set()
+
+
+POLICIES = {"fair": Scheduler, "fcfs": FirstComeFirstServed}
 
 
 def replay(jobs: list[TraceJob], scheduler: Scheduler) -> None:
@@ -157,12 +186,56 @@ def print_report(scheduler: Scheduler) -> None:
     print("\nnodes launched:", ", ".join(f"{n} {name}" for name, n in sorted(types.items())))
 
 
+def run_policy(
+    jobs: list[TraceJob], max_nodes_per_team: int, idle_minutes: float, policy: str, seed: int
+) -> Scheduler:
+    clock = SimClock(jobs[0].submitted_at)
+    scheduler = POLICIES[policy](
+        clock,
+        FakeProvider(clock, seed=seed),
+        max_nodes_per_team=max_nodes_per_team,
+        idle_timeout=timedelta(minutes=idle_minutes),
+    )
+    replay(jobs, scheduler)
+    return scheduler
+
+
+def compare(run, seeds: int) -> None:
+    """Average each policy over several seeds, because one run can be lucky."""
+    print(f"average of {seeds} runs, each with different cloud failures\n")
+    print("policy  team      p50 wait  p90 wait  max wait  in 10 min  total cost")
+    pairs = [(policy, seed) for policy in POLICIES for seed in range(1, seeds + 1)]
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(run, *zip(*pairs)))
+    for policy in POLICIES:
+        runs = [result for (name, _), result in zip(pairs, results) if name == policy]
+        waits = [waits_by_team(scheduler) for scheduler in runs]
+        for team in waits[0]:
+            w = [run_waits[team] for run_waits in waits]
+            p50, p90, longest = (mean(percentile(x, p) for x in w) for p in (50, 90, 100))
+            in_time = mean(100 * sum(m <= 10 for m in x) / len(x) for x in w)
+            print(f"{policy:<8}{team:<9}{p50:>9.0f}{p90:>10.0f}{longest:>10.0f}{in_time:>10.0f}%")
+        cost = mean(
+            sum(
+                c.total_cost
+                for c in cost_report(
+                    s.jobs.values(), s.provider.nodes.values(), s.clock.now
+                ).values()
+            )
+            for s in runs
+        )
+        print(f"{policy:<8}{'ALL':<9}{'':>40}{cost:>12.2f}\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Replay a trace through the scheduler.")
     parser.add_argument("trace")
     parser.add_argument("--seed", type=int, default=1, help="for the fake cloud's failures")
     parser.add_argument("--idle-minutes", type=float, default=IDLE_TIMEOUT.seconds / 60)
-    parser.add_argument("--max-nodes-per-team", type=int, default=6)
+    parser.add_argument("--max-nodes-per-team", type=int, default=MAX_NODES_PER_TEAM)
+    parser.add_argument("--policy", choices=POLICIES, default="fair")
+    parser.add_argument("--compare", action="store_true", help="compare all policies")
+    parser.add_argument("--runs", type=int, default=5, help="runs per policy to compare")
     args = parser.parse_args()
 
     trace = load_trace(args.trace)
@@ -171,15 +244,11 @@ def main() -> None:
         print("  " + problem)
     print()
 
-    clock = SimClock(trace.jobs[0].submitted_at)
-    scheduler = Scheduler(
-        clock,
-        FakeProvider(clock, seed=args.seed),
-        max_nodes_per_team=args.max_nodes_per_team,
-        idle_timeout=timedelta(minutes=args.idle_minutes),
-    )
-    replay(trace.jobs, scheduler)
-    print_report(scheduler)
+    run = partial(run_policy, trace.jobs, args.max_nodes_per_team, args.idle_minutes)
+    if args.compare:
+        compare(run, args.runs)
+    else:
+        print_report(run(args.policy, args.seed))
 
 
 if __name__ == "__main__":

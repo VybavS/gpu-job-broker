@@ -26,7 +26,7 @@ def new_scheduler():
 def everything(scheduler):
     provider = scheduler.provider
     return (
-        scheduler.clock.now, scheduler.jobs, scheduler.launch_failures,
+        scheduler.clock.now, scheduler.jobs, scheduler.unfinished, scheduler.launch_failures,
         scheduler.retry_launch_at, provider.nodes, provider.boot_plan,
         provider.attempts, provider.outage_until, provider.seed,
     )

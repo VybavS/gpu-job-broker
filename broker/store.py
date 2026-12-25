@@ -99,7 +99,7 @@ class Store:
 
         # Sorting by length first puts job-2 before job-10.
         for row in self.db.execute("SELECT * FROM jobs ORDER BY length(id), id"):
-            scheduler.jobs[row["id"]] = Job(
+            job = Job(
                 id=row["id"],
                 team=row["team"],
                 gpus=row["gpus"],
@@ -112,6 +112,7 @@ class Store:
                 finished_at=to_time(row["finished_at"]),
                 client_key=row["client_key"],
             )
+            scheduler.add(job)
         for row in self.db.execute("SELECT * FROM nodes ORDER BY length(id), id"):
             provider.nodes[row["id"]] = Node(
                 id=row["id"],

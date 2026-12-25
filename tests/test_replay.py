@@ -6,7 +6,13 @@ import pytest
 from broker.clock import SimClock
 from broker.models import JobState
 from broker.provider import FakeProvider
-from broker.replay import load_trace, percentile, replay, waits_by_team
+from broker.replay import (
+    FirstComeFirstServed,
+    load_trace,
+    percentile,
+    replay,
+    waits_by_team,
+)
 from broker.scheduler import Scheduler
 
 TRACE = Path(__file__).parent.parent / "data" / "01a_trace.csv"
@@ -19,9 +25,9 @@ def load(tmp_path, *lines):
     return load_trace(str(path))
 
 
-def run(jobs, **provider_settings):
+def run(jobs, policy=Scheduler, **provider_settings):
     clock = SimClock(jobs[0].submitted_at)
-    scheduler = Scheduler(clock, FakeProvider(clock, **provider_settings))
+    scheduler = policy(clock, FakeProvider(clock, **provider_settings))
     replay(jobs, scheduler)
     return scheduler
 
@@ -94,3 +100,13 @@ def test_percentiles_are_real_values():
 def test_a_missing_file_is_an_error():
     with pytest.raises(FileNotFoundError):
         load_trace("missing.csv")
+
+
+def test_a_burst_delays_other_teams_only_without_fairness(tmp_path):
+    burst = ["2025-03-03T10:00:00Z,vision,8,60,%d,normal,succeeded" % (60 + i) for i in range(30)]
+    trace = load(tmp_path, *burst, "2025-03-03T10:05:00Z,nlp,1,30,20,normal,succeeded")
+    good_cloud = {"outage_rate": 0, "never_ready_rate": 0}
+    fair = waits_by_team(run(trace.jobs, **good_cloud))
+    fcfs = waits_by_team(run(trace.jobs, FirstComeFirstServed, **good_cloud))
+    assert fair["nlp"][0] < 10
+    assert fcfs["nlp"][0] > 60

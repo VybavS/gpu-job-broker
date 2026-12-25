@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 
 from broker.clock import SimClock
 from broker.provider import FakeProvider
-from broker.scheduler import Scheduler
+from broker.scheduler import MAX_NODES_PER_TEAM, Scheduler
 from broker.store import Store
 
 log = logging.getLogger(__name__)
@@ -30,7 +30,7 @@ class Settings:
     db_path: str = "broker.db"
     speed: float = 60  # simulated seconds per real second, 0 stops the clock
     idle_minutes: float = 10
-    max_nodes_per_team: int = 6
+    max_nodes_per_team: int = MAX_NODES_PER_TEAM
     seed: int = 1
     start_time: str = "2025-03-03T00:00:00+00:00"  # only used for a new database
 

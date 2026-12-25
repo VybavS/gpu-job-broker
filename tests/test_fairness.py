@@ -44,7 +44,7 @@ def test_a_burst_cannot_take_every_node(scheduler):
     for _ in range(166):
         scheduler.submit("vision", 1, 30)
     scheduler.tick()
-    assert nodes_per_team(scheduler) == {"vision": 6}
+    assert nodes_per_team(scheduler) == {"vision": 8}
 
     late = scheduler.submit("nlp", 1, 30)
     scheduler.tick()
@@ -131,3 +131,34 @@ def test_small_jobs_stop_overtaking_a_big_job_after_30_minutes(scheduler):
     scheduler.finish(early.id, JobState.SUCCEEDED)
     scheduler.tick()
     assert big.state is JobState.RUNNING and late.state is JobState.QUEUED
+
+
+def small_nodes_and_a_queue(scheduler, queued):
+    """The team is at its limit with two busy small nodes and more jobs waiting."""
+    scheduler.max_nodes_per_team = 2
+    for _ in range(2):
+        scheduler.launch_for("nlp", "gpu-s")
+    running = [scheduler.submit("nlp", 1, 30) for _ in range(2)]
+    advance(scheduler, minutes=8)
+    for _ in range(queued):
+        scheduler.submit("nlp", 1, 30)
+    scheduler.finish(running[0].id, JobState.SUCCEEDED)
+    scheduler.tick()
+    return running, sorted(n.type.name for n in scheduler.provider.alive_nodes())
+
+
+def test_long_queue_replaces_a_small_node_without_interrupting_jobs(scheduler):
+    running, node_types = small_nodes_and_a_queue(scheduler, queued=9)
+    assert node_types == ["gpu-l", "gpu-s"]
+    assert running[1].state is JobState.RUNNING
+
+
+def test_short_queue_keeps_using_small_nodes(scheduler):
+    _, node_types = small_nodes_and_a_queue(scheduler, queued=8)
+    assert node_types == ["gpu-s", "gpu-s"]
+
+
+def test_small_nodes_are_kept_while_there_is_no_capacity(scheduler):
+    scheduler.retry_launch_at = START + timedelta(hours=1)
+    _, node_types = small_nodes_and_a_queue(scheduler, queued=9)
+    assert node_types == ["gpu-s", "gpu-s"]
