@@ -3,6 +3,13 @@
 Team isolation: a node belongs to one team from launch until it is terminated.
 Security's rule covers a team's data, not only its running jobs, and data can
 stay on a disk after a job ends. So an idle node is never passed to another team.
+
+Fairness between teams: nodes belong to teams, so what teams compete for is the
+right to launch one. The team holding the fewest GPUs goes first, and no team may
+hold more than max_nodes_per_team nodes, so a burst cannot take every slot.
+
+Priority orders jobs inside one team only. If it worked across teams, every team
+would mark every job high. It never interrupts a running job.
 """
 
 from datetime import datetime, timedelta
@@ -18,6 +25,14 @@ MAX_RETRY_DELAY = timedelta(minutes=5)
 # Nodes are ready within 8 minutes or never. Waiting for the provider to report
 # the failure at 15 minutes would only cost more money and delay the jobs.
 STARTUP_TIMEOUT = timedelta(minutes=9)
+
+# A waiting job gains one priority level each time this passes, so low priority
+# means later, not never.
+AGING_STEP = timedelta(hours=2)
+
+# Small jobs may start ahead of a job that does not fit yet, but only until it has
+# waited this long. After that they leave GPUs free for it.
+OVERTAKING_LIMIT = timedelta(minutes=30)
 
 
 def smallest_type_for(gpus: int) -> str:
@@ -41,9 +56,12 @@ def jobs_that_do_not_fit(jobs: list[Job], gaps: list[int]) -> list[Job]:
 
 
 class Scheduler:
-    def __init__(self, clock: SimClock, provider: FakeProvider):
+    def __init__(
+        self, clock: SimClock, provider: FakeProvider, max_nodes_per_team: int = 6
+    ):
         self.clock = clock
         self.provider = provider
+        self.max_nodes_per_team = max_nodes_per_team
         self.jobs: dict[str, Job] = {}
         self.launch_failures = 0  # in a row, because of missing capacity
         self.retry_launch_at: datetime | None = None
@@ -97,9 +115,25 @@ class Scheduler:
     def free_gpus(self, node: Node) -> int:
         return node.type.gpus - sum(job.gpus for job in self.running_on(node))
 
-    def queued_jobs(self) -> list[Job]:
-        """Oldest first."""
-        return [job for job in self.jobs.values() if job.state is JobState.QUEUED]
+    def queues(self) -> dict[str, list[Job]]:
+        """Queued jobs per team, in the order they should start."""
+        queues: dict[str, list[Job]] = {}
+        for job in self.jobs.values():
+            if job.state is JobState.QUEUED:
+                queues.setdefault(job.team, []).append(job)
+        for queue in queues.values():
+            # Jobs with the same priority keep their submission order.
+            queue.sort(key=self._current_priority, reverse=True)
+        return queues
+
+    def nodes_of(self, team: str) -> list[Node]:
+        return [node for node in self.provider.alive_nodes() if node.team == team]
+
+    def _waited(self, job: Job) -> timedelta:
+        return self.clock.now - job.submitted_at
+
+    def _current_priority(self, job: Job) -> int:
+        return min(job.priority + self._waited(job) // AGING_STEP, Priority.HIGH)
 
     def _give_up_on_stuck_nodes(self) -> None:
         for node in self.provider.alive_nodes():
@@ -108,36 +142,53 @@ class Scheduler:
                 self.provider.terminate_node(node.id)
 
     def _place_queued_jobs(self) -> None:
-        # A job that does not fit is skipped, so it does not block others.
-        for job in self.queued_jobs():
-            node = self._find_node(job)
-            if node:
-                job.start(node.id, self.clock.now)
+        for queue in self.queues().values():
+            for job in queue:
+                node = self._find_node(job)
+                if node:
+                    job.start(node.id, self.clock.now)
+                elif self._waited(job) >= OVERTAKING_LIMIT:
+                    break
 
     def _launch_nodes_for_waiting_jobs(self) -> None:
         if self.retry_launch_at and self.clock.now < self.retry_launch_at:
             return
-        queued = self.queued_jobs()
-        for team in dict.fromkeys(job.team for job in queued):
-            # Nodes that are already starting will take some of these jobs.
-            starting = [
-                node.type.gpus
-                for node in self.provider.alive_nodes()
-                if node.team == team and node.state is NodeState.STARTING
-            ]
-            waiting = jobs_that_do_not_fit([j for j in queued if j.team == team], starting)
-            while waiting:
-                type_name = smallest_type_for(sum(job.gpus for job in waiting))
-                try:
-                    node = self.launch_for(team, type_name)
-                except NodeLimitReached:
-                    return  # not a fault: try again on the next tick
-                except CapacityUnavailable:
-                    self._delay_next_launch()
-                    return
-                self.launch_failures = 0
-                self.retry_launch_at = None
-                waiting = jobs_that_do_not_fit(waiting, [node.type.gpus])
+        waiting = {
+            team: jobs_that_do_not_fit(queue, self._starting_gpus(team))
+            for team, queue in self.queues().items()
+        }
+        while team := self._next_team_to_launch_for(waiting):
+            type_name = smallest_type_for(sum(job.gpus for job in waiting[team]))
+            try:
+                node = self.launch_for(team, type_name)
+            except NodeLimitReached:
+                return  # not a fault: try again on the next tick
+            except CapacityUnavailable:
+                self._delay_next_launch()
+                return
+            self.launch_failures = 0
+            self.retry_launch_at = None
+            waiting[team] = jobs_that_do_not_fit(waiting[team], [node.type.gpus])
+
+    def _next_team_to_launch_for(self, waiting: dict[str, list[Job]]) -> str | None:
+        """The team holding the fewest GPUs, among teams that may launch a node."""
+        teams = [
+            team
+            for team, jobs in waiting.items()
+            if jobs and len(self.nodes_of(team)) < self.max_nodes_per_team
+        ]
+        return min(teams, key=self._gpus_held, default=None)
+
+    def _gpus_held(self, team: str) -> int:
+        """Counts idle and starting nodes too: they also use up the shared limit."""
+        return sum(node.type.gpus for node in self.nodes_of(team))
+
+    def _starting_gpus(self, team: str) -> list[int]:
+        return [
+            node.type.gpus
+            for node in self.nodes_of(team)
+            if node.state is NodeState.STARTING
+        ]
 
     def _delay_next_launch(self) -> None:
         delay = min(FIRST_RETRY_DELAY * 2**self.launch_failures, MAX_RETRY_DELAY)
@@ -148,9 +199,8 @@ class Scheduler:
         """The fullest node that still fits, which keeps larger gaps for larger jobs."""
         candidates = [
             node
-            for node in self.provider.alive_nodes()
+            for node in self.nodes_of(job.team)
             if node.state is NodeState.READY
-            and node.team == job.team
             and self.free_gpus(node) >= job.gpus
         ]
         return min(candidates, key=self.free_gpus, default=None)

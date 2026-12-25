@@ -124,27 +124,28 @@ def test_node_that_never_becomes_ready_is_replaced_after_9_minutes():
 
 def test_node_limit_is_respected_and_does_not_delay_retries():
     scheduler = make_scheduler()
-    for _ in range(12):
-        scheduler.submit("nlp", 8, 30)
+    for i in range(12):
+        scheduler.submit(["nlp", "vision"][i % 2], 8, 30)
     scheduler.tick()
     assert alive_types(scheduler) == ["gpu-l"] * 10
     assert scheduler.retry_launch_at is None
 
 
-@pytest.mark.parametrize("seed", [2, 3, 4, 5, 6])
-def test_all_jobs_finish_even_with_a_very_unreliable_cloud(seed):
-    scheduler = make_scheduler(outage_rate=0.3, never_ready_rate=0.3, seed=seed)
-    for i in range(20):
-        scheduler.submit("nlp", [1, 2, 4, 8][i % 4], 30)
-    scheduler.tick()
-    for _ in range(600):
-        run(scheduler, 1)
-        for job in list(scheduler.jobs.values()):
-            if job.started_at and not job.is_finished:
-                if scheduler.clock.now - job.started_at >= timedelta(minutes=30):
-                    scheduler.finish(job.id, JobState.SUCCEEDED)
-    assert {j.state for j in scheduler.jobs.values()} == {JobState.SUCCEEDED}
-    # Check that the test really did hit bad nodes and refused launches.
-    nodes = scheduler.provider.nodes.values()
-    assert NodeState.TERMINATED in [n.state for n in nodes]
-    assert scheduler.provider.attempts > len(nodes)
+def test_all_jobs_finish_even_with_a_very_unreliable_cloud():
+    bad_nodes = refused = 0
+    for seed in range(20):
+        scheduler = make_scheduler(outage_rate=0.3, never_ready_rate=0.3, seed=seed)
+        for i in range(20):
+            scheduler.submit("nlp", [1, 2, 4, 8][i % 4], 30)
+        scheduler.tick()
+        for _ in range(600):
+            run(scheduler, 1)
+            for job in scheduler.jobs.values():
+                if job.state is JobState.RUNNING:
+                    if scheduler.clock.now - job.started_at >= timedelta(minutes=30):
+                        scheduler.finish(job.id, JobState.SUCCEEDED)
+        assert all(j.state is JobState.SUCCEEDED for j in scheduler.jobs.values()), seed
+        nodes = scheduler.provider.nodes.values()
+        bad_nodes += sum(n.state is NodeState.TERMINATED for n in nodes)
+        refused += scheduler.provider.attempts - len(nodes)
+    assert bad_nodes > 20 and refused > 20  # the cloud really was unreliable
