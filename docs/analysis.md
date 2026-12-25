@@ -34,7 +34,7 @@ Waits are in minutes. "In 10 min" is the share of jobs that started within 10 mi
 |---|---|---|---|---|---|---|
 | forecast | 1 | 1 | 33 | 33 | 90% | 89% |
 | nlp | 6 | 6 | 43 | 33 | 85% | 90% |
-| platform | 0 | 3 | **20** | **121** | 95% | 81% |
+| platform | 0 | 3 | **20** | **121** | 95% | 82% |
 | speech | 6 | 6 | **35** | **105** | 88% | 89% |
 | vision | 49 | 53 | 125 | 142 | 36% | 35% |
 | **Total cost** | **3,155** | **3,097** | | | | |

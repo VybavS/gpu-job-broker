@@ -84,6 +84,27 @@ def test_retries_wait_longer_while_there_is_no_capacity(monkeypatch):
     assert attempts == [0, 1, 3, 7, 12, 17]
 
 
+def test_an_outage_of_two_days_is_survived():
+    scheduler = make_scheduler(outage_rate=1)
+    job = scheduler.submit("nlp", 1, 30)
+    scheduler.tick()
+    run(scheduler, 2 * 24 * 60)
+    scheduler.provider.outage_rate = 0
+    run(scheduler, 30 + 5 + 8)
+    assert job.state is JobState.RUNNING
+
+
+def test_failures_are_forgotten_when_nobody_needs_a_node():
+    scheduler = make_scheduler(outage_rate=1)
+    job = scheduler.submit("nlp", 1, 30)
+    scheduler.tick()
+    run(scheduler, 80)
+    assert scheduler.launch_failures >= 15  # enough for the NoCloudCapacity alert
+    scheduler.cancel(job.id)
+    scheduler.tick()
+    assert scheduler.launch_failures == 0  # so the alert clears
+
+
 def test_running_jobs_and_free_nodes_still_work_during_an_outage():
     scheduler = make_scheduler()
     first = scheduler.submit("nlp", 4, 30)

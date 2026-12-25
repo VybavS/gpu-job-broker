@@ -99,7 +99,3 @@ class FakeProvider:
 
     def alive_nodes(self) -> list[Node]:
         return [n for n in self.nodes.values() if n.ended_at is None]
-
-    def next_event_at(self) -> datetime | None:
-        """For the simulator only: when to move the clock to next."""
-        return min((due for due, _ in self.boot_plan.values()), default=None)

@@ -111,7 +111,7 @@ def test_terminating_while_starting_cancels_startup():
     provider.clock.advance(minutes(60))
     provider.refresh()
     assert node.state is NodeState.TERMINATED and node.ready_at is None
-    assert provider.next_event_at() is None
+    assert provider.boot_plan == {}
 
 
 def test_same_seed_gives_same_results():

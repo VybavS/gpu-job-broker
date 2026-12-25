@@ -28,9 +28,8 @@ from broker.provider import (
 
 log = logging.getLogger(__name__)
 
-# Wait 1, 2, 4, then 5 minutes between launch attempts while there is no capacity.
-FIRST_RETRY_DELAY = timedelta(minutes=1)
-MAX_RETRY_DELAY = timedelta(minutes=5)
+# Minutes between launch attempts while there is no capacity. The last one repeats.
+RETRY_DELAYS = (1, 2, 4, 5)
 
 # Nodes are ready within 8 minutes or never. Waiting for the provider to report
 # the failure at 15 minutes would only cost more money and delay the jobs.
@@ -219,7 +218,7 @@ class Scheduler:
 
     def _teams_that_outgrew_small_nodes(self) -> set[str]:
         """Teams with a long queue that can only grow by replacing small nodes."""
-        if self.retry_launch_at:
+        if self._is_waiting_to_retry():
             return set()  # no capacity: a node given up now might not be replaced
         no_free_slot = len(self.provider.alive_nodes()) >= MAX_ALIVE_NODES
         return {
@@ -262,12 +261,15 @@ class Scheduler:
                     break
 
     def _launch_nodes_for_waiting_jobs(self) -> None:
-        if self.retry_launch_at and self.clock.now < self.retry_launch_at:
-            return
         waiting = {
             team: jobs_that_do_not_fit(queue, self._starting_gpus(team))
             for team, queue in self.queues().items()
         }
+        if not self._next_team_to_launch_for(waiting):
+            self._forget_launch_failures()  # nobody needs a node any more
+            return
+        if self._is_waiting_to_retry():
+            return
         while team := self._next_team_to_launch_for(waiting):
             type_name = smallest_type_for(sum(job.gpus for job in waiting[team]))
             try:
@@ -279,8 +281,7 @@ class Scheduler:
             except CapacityUnavailable:
                 self._delay_next_launch()
                 return
-            self.launch_failures = 0
-            self.retry_launch_at = None
+            self._forget_launch_failures()
             waiting[team] = jobs_that_do_not_fit(waiting[team], [node.type.gpus])
 
     def _next_team_to_launch_for(self, waiting: dict[str, list[Job]]) -> str | None:
@@ -303,16 +304,23 @@ class Scheduler:
             if node.state is NodeState.STARTING
         ]
 
+    def _is_waiting_to_retry(self) -> bool:
+        return self.retry_launch_at is not None and self.clock.now < self.retry_launch_at
+
+    def _forget_launch_failures(self) -> None:
+        self.launch_failures = 0
+        self.retry_launch_at = None
+
     def _delay_next_launch(self) -> None:
-        delay = min(FIRST_RETRY_DELAY * 2**self.launch_failures, MAX_RETRY_DELAY)
+        delay = RETRY_DELAYS[min(self.launch_failures, len(RETRY_DELAYS) - 1)]
         self.launch_failures += 1
-        self.retry_launch_at = self.clock.now + delay
+        self.retry_launch_at = self.clock.now + timedelta(minutes=delay)
         self._log(
             "launch_refused",
             logging.WARNING,
             reason="no_capacity",
             failures=self.launch_failures,
-            retry_in_minutes=delay // timedelta(minutes=1),
+            retry_in_minutes=delay,
         )
 
     def _find_node(self, job: Job, min_node_gpus: int) -> Node | None:

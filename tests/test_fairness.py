@@ -158,7 +158,31 @@ def test_short_queue_keeps_using_small_nodes(scheduler):
     assert node_types == ["gpu-s", "gpu-s"]
 
 
-def test_small_nodes_are_kept_while_there_is_no_capacity(scheduler):
-    scheduler.retry_launch_at = START + timedelta(hours=1)
-    _, node_types = small_nodes_and_a_queue(scheduler, queued=9)
-    assert node_types == ["gpu-s", "gpu-s"]
+def test_small_nodes_are_kept_during_an_outage_and_replaced_after_it(scheduler):
+    other = scheduler.launch_for("vision", "gpu-s")
+    scheduler.submit("vision", 1, 30)
+    scheduler.submit("vision", 8, 30)  # needs a node, so the retry delay stays active
+    scheduler.retry_launch_at = START + timedelta(minutes=20)
+    running, node_types = small_nodes_and_a_queue(scheduler, queued=12)
+    assert node_types == ["gpu-s", "gpu-s", "gpu-s"]
+
+    advance(scheduler, minutes=12)  # the outage is over
+    for job in scheduler.running_on(scheduler.provider.nodes[running[1].node_id]):
+        scheduler.finish(job.id, JobState.SUCCEEDED)
+    scheduler.tick()
+    nlp_types = [n.type.name for n in scheduler.nodes_of("nlp")]
+    assert "gpu-l" in nlp_types
+    assert other.state.value == "ready"
+
+
+def test_an_old_outage_does_not_stop_the_replacement_of_small_nodes(scheduler):
+    # The team is at its limit, so no launch will ever succeed and clear the failure.
+    scheduler.launch_failures = 1
+    scheduler.retry_launch_at = START + timedelta(minutes=1)
+    small_nodes_and_a_queue(scheduler, queued=20)
+    for _ in range(3):
+        advance(scheduler, minutes=1)
+        for job in list(scheduler.unfinished.values()):
+            if job.state is JobState.RUNNING:
+                scheduler.finish(job.id, JobState.SUCCEEDED)
+    assert "gpu-l" in [n.type.name for n in scheduler.nodes_of("nlp")]
